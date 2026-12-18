@@ -1,0 +1,306 @@
+diff --git a/.env.example b/.env.example
+index 925b2f0..bfb33a9 100644
+--- a/.env.example
++++ b/.env.example
+@@ -277,3 +277,7 @@ AZURE_APP_SECRET=
+ 
+ # REDIS_ALFRED_SIZE=10
+ # REDIS_VELMA_SIZE=10
++
++# Calendar app embedded in the sidebar (iframe). Its signing key is derived from SECRET_KEY_BASE;
++# print it with: bundle exec rails runner "puts Calendar::SessionTokenService.signing_key"
++CALENDAR_APP_URL=
+diff --git a/app/controllers/api/v1/accounts/calendar_sessions_controller.rb b/app/controllers/api/v1/accounts/calendar_sessions_controller.rb
+new file mode 100644
+index 0000000..fdd7c9e
+--- /dev/null
++++ b/app/controllers/api/v1/accounts/calendar_sessions_controller.rb
+@@ -0,0 +1,27 @@
++class Api::V1::Accounts::CalendarSessionsController < Api::V1::Accounts::BaseController
++  before_action :ensure_agent
++  before_action :ensure_calendar_configured
++
++  # POST /api/v1/accounts/:account_id/calendar_session
++  # Authenticated (and account membership checked) by Api::V1::Accounts::BaseController.
++  def create
++    session = Calendar::SessionTokenService.new(user: current_user, account_user: Current.account_user).perform
++
++    response.set_header('Cache-Control', 'no-store')
++    render json: { token: session[:token], expires_at: session[:expires_at], calendar_url: calendar_url }
++  end
++
++  private
++
++  def ensure_agent
++    render_unauthorized('Only agents can open the calendar') unless current_user && Current.account_user
++  end
++
++  def ensure_calendar_configured
++    render json: { error: 'Calendar app is not configured' }, status: :service_unavailable if calendar_url.blank?
++  end
++
++  def calendar_url
++    ENV.fetch('CALENDAR_APP_URL', nil)
++  end
++end
+diff --git a/app/javascript/dashboard/api/calendarSession.js b/app/javascript/dashboard/api/calendarSession.js
+new file mode 100644
+index 0000000..39a1cbe
+--- /dev/null
++++ b/app/javascript/dashboard/api/calendarSession.js
+@@ -0,0 +1,9 @@
++import ApiClient from './ApiClient';
++
++class CalendarSessionAPI extends ApiClient {
++  constructor() {
++    super('calendar_session', { accountScoped: true });
++  }
++}
++
++export default new CalendarSessionAPI();
+diff --git a/app/javascript/dashboard/components-next/sidebar/Sidebar.vue b/app/javascript/dashboard/components-next/sidebar/Sidebar.vue
+index b5a9e24..3c4c01c 100644
+--- a/app/javascript/dashboard/components-next/sidebar/Sidebar.vue
++++ b/app/javascript/dashboard/components-next/sidebar/Sidebar.vue
+@@ -233,6 +233,13 @@ const menuItems = computed(() => {
+         count: 'notifications/getUnreadCount',
+       },
+     },
++    {
++      name: 'Calendar',
++      label: t('SIDEBAR.CALENDAR'),
++      icon: 'i-lucide-calendar-days',
++      to: accountScopedRoute('calendar_index'),
++      activeOn: ['calendar_index'],
++    },
+     {
+       name: 'Conversation',
+       label: t('SIDEBAR.CONVERSATIONS'),
+diff --git a/app/javascript/dashboard/i18n/locale/en/settings.json b/app/javascript/dashboard/i18n/locale/en/settings.json
+index d885cf8..83dfd1e 100644
+--- a/app/javascript/dashboard/i18n/locale/en/settings.json
++++ b/app/javascript/dashboard/i18n/locale/en/settings.json
+@@ -308,6 +308,7 @@
+     "SETTINGS": "Settings",
+     "CONTACTS": "Contacts",
+     "ACTIVE": "Active",
++    "CALENDAR": "Calendar",
+     "COMPANIES": "Companies",
+     "ALL_COMPANIES": "All Companies",
+     "CAPTAIN": "Captain",
+@@ -383,6 +384,12 @@
+     "CAPTAIN_AI": "Captain",
+     "CONVERSATION_WORKFLOW": "Conversation Workflow"
+   },
++  "CALENDAR_APP": {
++    "TITLE": "Calendar",
++    "LOADING": "Loading calendar...",
++    "LOAD_ERROR": "The calendar could not be loaded.",
++    "RETRY": "Try again"
++  },
+   "CAPTAIN_SETTINGS": {
+     "TITLE": "Captain Settings",
+     "DESCRIPTION": "Configure your AI models and features for Captain. Captain follows a credit based billing, you will be charged credits for every action Captain takes based on the model selected.",
+diff --git a/app/javascript/dashboard/routes/dashboard/calendar/CalendarIndex.vue b/app/javascript/dashboard/routes/dashboard/calendar/CalendarIndex.vue
+new file mode 100644
+index 0000000..0e7f76b
+--- /dev/null
++++ b/app/javascript/dashboard/routes/dashboard/calendar/CalendarIndex.vue
+@@ -0,0 +1,88 @@
++<script setup>
++import { ref, computed, onMounted, onBeforeUnmount } from 'vue';
++import { useI18n } from 'vue-i18n';
++import CalendarSessionAPI from 'dashboard/api/calendarSession';
++import Button from 'dashboard/components-next/button/Button.vue';
++
++const { t } = useI18n();
++
++const frame = ref(null);
++const frameUrl = ref('');
++const hasError = ref(false);
++let session = null;
++
++const calendarOrigin = computed(() =>
++  frameUrl.value ? new URL(frameUrl.value).origin : ''
++);
++
++// The signed token is only ever sent to the calendar's own origin, never '*'.
++const sendSession = () => {
++  frame.value?.contentWindow?.postMessage(
++    {
++      type: 'calendar:session',
++      token: session.token,
++      expiresAt: session.expires_at,
++    },
++    calendarOrigin.value
++  );
++};
++
++const fetchSession = async () => {
++  ({ data: session } = await CalendarSessionAPI.create());
++};
++
++const onMessage = async event => {
++  if (
++    event.source !== frame.value?.contentWindow ||
++    event.origin !== calendarOrigin.value
++  ) {
++    return;
++  }
++
++  if (event.data?.type === 'calendar:token-request') await fetchSession();
++  if (['calendar:ready', 'calendar:token-request'].includes(event.data?.type)) {
++    sendSession();
++  }
++};
++
++const load = async () => {
++  hasError.value = false;
++  try {
++    await fetchSession();
++    frameUrl.value = session.calendar_url;
++  } catch {
++    hasError.value = true;
++  }
++};
++
++onMounted(() => {
++  window.addEventListener('message', onMessage);
++  load();
++});
++
++onBeforeUnmount(() => window.removeEventListener('message', onMessage));
++</script>
++
++<template>
++  <div class="flex w-full h-full min-h-0 bg-n-surface-1">
++    <iframe
++      v-if="frameUrl"
++      ref="frame"
++      :src="frameUrl"
++      :title="t('CALENDAR_APP.TITLE')"
++      sandbox="allow-scripts allow-same-origin allow-forms allow-modals"
++      referrerpolicy="no-referrer"
++      class="w-full h-full border-0"
++    />
++    <div
++      v-else
++      class="flex flex-col items-center justify-center w-full h-full gap-4 text-n-slate-11"
++    >
++      <template v-if="hasError">
++        <span>{{ t('CALENDAR_APP.LOAD_ERROR') }}</span>
++        <Button :label="t('CALENDAR_APP.RETRY')" @click="load" />
++      </template>
++      <span v-else>{{ t('CALENDAR_APP.LOADING') }}</span>
++    </div>
++  </div>
++</template>
+diff --git a/app/javascript/dashboard/routes/dashboard/calendar/routes.js b/app/javascript/dashboard/routes/dashboard/calendar/routes.js
+new file mode 100644
+index 0000000..766cb1c
+--- /dev/null
++++ b/app/javascript/dashboard/routes/dashboard/calendar/routes.js
+@@ -0,0 +1,17 @@
++import { frontendURL } from 'dashboard/helper/URLHelper';
++import CalendarIndex from './CalendarIndex.vue';
++import {
++  ROLES,
++  CONVERSATION_PERMISSIONS,
++} from 'dashboard/constants/permissions.js';
++
++export const routes = [
++  {
++    path: frontendURL('accounts/:accountId/calendar'),
++    name: 'calendar_index',
++    component: CalendarIndex,
++    meta: {
++      permissions: [...ROLES, ...CONVERSATION_PERMISSIONS],
++    },
++  },
++];
+diff --git a/app/javascript/dashboard/routes/dashboard/dashboard.routes.js b/app/javascript/dashboard/routes/dashboard/dashboard.routes.js
+index 1882923..4ef49fe 100644
+--- a/app/javascript/dashboard/routes/dashboard/dashboard.routes.js
++++ b/app/javascript/dashboard/routes/dashboard/dashboard.routes.js
+@@ -5,6 +5,7 @@ import { routes as contactRoutes } from './contacts/routes';
+ import { routes as companyRoutes } from './companies/routes';
+ import { routes as notificationRoutes } from './notifications/routes';
+ import { routes as inboxRoutes } from './inbox/routes';
++import { routes as calendarRoutes } from './calendar/routes';
+ import { frontendURL } from '../../helper/URLHelper';
+ import helpcenterRoutes from './helpcenter/helpcenter.routes';
+ import campaignsRoutes from './campaigns/campaigns.routes';
+@@ -21,6 +22,7 @@ export default {
+       children: [
+         ...captainRoutes,
+         ...inboxRoutes,
++        ...calendarRoutes,
+         ...conversation.routes,
+         ...settings.routes,
+         ...contactRoutes,
+diff --git a/app/services/calendar/session_token_service.rb b/app/services/calendar/session_token_service.rb
+new file mode 100644
+index 0000000..580379f
+--- /dev/null
++++ b/app/services/calendar/session_token_service.rb
+@@ -0,0 +1,48 @@
++# Issues the short-lived, signed token that the embedded Calendar app uses to learn
++# which Chatwoot agent is logged in. The Calendar API verifies it (HS256) and takes
++# the agent id / name / account from the token, never from the request.
++#
++# The signing key is DERIVED from SECRET_KEY_BASE instead of using it directly, so the
++# raw secret (which also protects cookies, signed URLs and other Chatwoot tokens)
++# never has to be shared with the Calendar service. Print the derived key for the
++# Calendar service with:
++#   bundle exec rails runner 'puts Calendar::SessionTokenService.signing_key'
++class Calendar::SessionTokenService
++  AUDIENCE = 'scaledesk-calendar'.freeze
++  ALGORITHM = 'HS256'.freeze
++  KEY_PURPOSE = 'scaledesk calendar session v1'.freeze
++  TTL = 10.minutes
++
++  def self.signing_key
++    Rails.application.key_generator.generate_key(KEY_PURPOSE, 32).unpack1('H*')
++  end
++
++  def initialize(user:, account_user:)
++    @user = user
++    @account_user = account_user
++  end
++
++  # @return [Hash] { token:, expires_at: } where expires_at is a unix timestamp
++  def perform
++    issued_at = Time.current.to_i
++    expires_at = issued_at + TTL.to_i
++    { token: JWT.encode(payload(issued_at, expires_at), self.class.signing_key, ALGORITHM), expires_at: expires_at }
++  end
++
++  private
++
++  def payload(issued_at, expires_at)
++    {
++      iss: ENV.fetch('FRONTEND_URL', nil),
++      aud: AUDIENCE,
++      sub: @user.id.to_s,
++      name: @user.name,
++      email: @user.email,
++      role: @account_user.role,
++      account_id: @account_user.account_id,
++      iat: issued_at,
++      exp: expires_at,
++      jti: SecureRandom.uuid
++    }
++  end
++end
+diff --git a/config/routes.rb b/config/routes.rb
+index 5fe70bd..160acb6 100644
+--- a/config/routes.rb
++++ b/config/routes.rb
+@@ -119,6 +119,7 @@ Rails.application.routes.draw do
+           end
+           resources :campaigns, only: [:index, :create, :show, :update, :destroy]
+           resources :dashboard_apps, only: [:index, :show, :create, :update, :destroy]
++          resource :calendar_session, only: [:create]
+           namespace :channels do
+             resource :twilio_channel, only: [:create]
+           end

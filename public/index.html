@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="chatwoot-origin" content="__CHATWOOT_ORIGIN__">
+  <title>Calendar</title>
+  <style>
+    body { margin: 0; font-family: system-ui, sans-serif; color: #1f2d3d; background: #fff; }
+    main { padding: 24px; }
+    dt { color: #5b6b7d; font-size: 12px; text-transform: uppercase; margin-top: 12px; }
+    dd { margin: 4px 0 0; font-size: 16px; }
+    #status { color: #5b6b7d; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Calendar</h1>
+    <p id="status">Waiting for Chatwoot...</p>
+    <dl id="agent" hidden>
+      <dt>Logged-in agent ID</dt><dd id="agent-id"></dd>
+      <dt>Logged-in agent name</dt><dd id="agent-name"></dd>
+    </dl>
+  </main>
+  <script>
+    const chatwootOrigin = document.querySelector('meta[name="chatwoot-origin"]').content;
+    const status = document.getElementById('status');
+    let token = null;      // in memory only, never stored
+    let refreshed = false; // ask for a new token at most once per failure
+
+    async function showAgent() {
+      const res = await fetch('/api/me', { headers: { Authorization: `Bearer ${token}` } });
+      if (res.status === 401 && !refreshed) {
+        refreshed = true;
+        window.parent.postMessage({ type: 'calendar:token-request' }, chatwootOrigin);
+        return;
+      }
+      if (!res.ok) { status.textContent = 'Could not verify your Chatwoot session.'; return; }
+      refreshed = false;
+      const agent = await res.json(); // verified by the server, not taken from the message
+      document.getElementById('agent-id').textContent = agent.id;
+      document.getElementById('agent-name').textContent = agent.name;
+      document.getElementById('agent').hidden = false;
+      status.textContent = 'Calendar is empty.';
+    }
+
+    window.addEventListener('message', (event) => {
+      if (event.origin !== chatwootOrigin || event.source !== window.parent) return;
+      if (event.data?.type !== 'calendar:session') return;
+      token = event.data.token;
+      showAgent();
+    });
+
+    if (window.parent === window) {
+      status.textContent = 'Open the calendar from Chatwoot.';
+    } else {
+      window.parent.postMessage({ type: 'calendar:ready' }, chatwootOrigin);
+    }
+  </script>
+</body>
+</html>
